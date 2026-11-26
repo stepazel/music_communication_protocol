@@ -28,10 +28,18 @@ codec_table = {
     "y": 81,
     "z": 82,
     " ": 83,
+    ",": 84,
+    ".": 85,
+    "?": 86,
+    "!": 87,
 }
+
+inverse_codec_table = {v: k for k, v in codec_table.items()}
 
 def encode_to_midi(message: str):
     return [codec_table[char] for char in message]
 
+def decode_from_midi(midis):
+    return ''.join([inverse_codec_table[midi_number] for midi_number in midis])
 
 
