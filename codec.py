@@ -32,6 +32,7 @@ codec_table = {
     ".": 85,
     "?": 86,
     "!": 87,
+    "'": 88,
 }
 
 inverse_codec_table = {v: k for k, v in codec_table.items()}

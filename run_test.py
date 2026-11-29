@@ -1,90 +1,264 @@
-"""Sends every line of a text file through broadcaster -> receiver and reports the results.
+"""Sends lines of a text file through broadcaster -> receiver and measures the protocol.
 
-Usage: python run_tests.py sentences.txt [results.csv]
+Usage:
+    python run_tests.py sentences.txt [--repeats 3] [--conditions "desk, 50 cm, quiet"] [--out results]
 
-Results are appended to the CSV (default results.csv) together with MESSAGE_TONE_TIME,
-so runs with different tone lengths can be compared later.
+Every message appends rows to two CSV files in the output directory:
+    runs.csv     one row per message: bit rates, goodput, latency, error counts, ...
+    symbols.csv  one row per aligned tone: sent vs received MIDI, pitch error in cents, ...
+
+Change MESSAGE_TONE_TIME in constants.py between sessions; it is stored with every row.
 """
+import argparse
 import csv
-import sys
+import math
+import statistics
 import threading
 import time
-from difflib import SequenceMatcher
+from collections import Counter
 from pathlib import Path
 
-from broadcaster import broadcast
-from receiver import receive
-from constants import MESSAGE_TONE_TIME
+from broadcaster import broadcast, build_signal
+from codec import encode_to_midi
+from constants import BLOCKS_PER_TONE, END_SILENCE_TIME, FS, MESSAGE_TONE_TIME, PAUSE_TIME
+from receiver import receive_detailed
 
-PAUSE_BETWEEN_RUNS = 1.0   # seconds; lets room echo die down before the next message
+PAUSE_BETWEEN_RUNS = 1.0  # seconds; lets room echo die down before the next message
+START_TIMEOUT = 10.0      # seconds the receiver waits for the start tone
+ALPHABET_SIZE = 32      # distinct tones the codec uses; None = detect from the codec
+CHARSET_SIZE = 32       # distinct characters the codec can send; None = detect from the codec
+
+RUN_FIELDS = [
+    "run_id", "conditions", "tone_time", "pause_time", "message", "received",
+    "n_chars", "n_symbols", "synced", "timed_out", "exact",
+    "char_substitutions", "char_deletions", "char_insertions", "char_error_rate", "char_accuracy",
+    "symbol_substitutions", "symbol_deletions", "symbol_insertions", "symbol_error_rate",
+    "duration_s", "latency_s", "decode_wait_s",
+    "bits_per_symbol", "gross_bitrate_bps", "effective_bitrate_bps", "payload_bitrate_bps",
+    "goodput_bps", "goodput_chars_s",
+    "mean_abs_cents", "max_abs_cents", "mean_blocks_per_tone", "min_blocks_per_tone",
+    "decode_error",
+]
+SYMBOL_FIELDS = [
+    "run_id", "conditions", "tone_time", "op", "sent_midi", "received_midi",
+    "cents_error", "blocks", "expected_blocks", "agreement", "rms",
+]
+
+
+
+
+
+def align(sent, received):
+    """Levenshtein alignment of two sequences.
+
+    Returns a list of (op, i, j): op is "match", "sub", "del" (missing in received)
+    or "ins" (extra in received); i / j index into sent / received, None where missing.
+    """
+    n, m = len(sent), len(received)
+    d = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1):
+        d[i][0] = i
+    for j in range(m + 1):
+        d[0][j] = j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            cost = 0 if sent[i - 1] == received[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+
+    ops = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and d[i][j] == d[i - 1][j - 1] + (sent[i - 1] != received[j - 1]):
+            ops.append(("match" if sent[i - 1] == received[j - 1] else "sub", i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif i > 0 and d[i][j] == d[i - 1][j] + 1:
+            ops.append(("del", i - 1, None))
+            i -= 1
+        else:
+            ops.append(("ins", None, j - 1))
+            j -= 1
+    return ops[::-1]
+
+
+def count_ops(ops):
+    c = Counter(op for op, _, _ in ops)
+    return c["match"], c["sub"], c["del"], c["ins"]
 
 
 def run_one(message):
-    """Starts the receiver in a background thread, broadcasts, returns (received, duration)."""
-    result = {"received": None}
+    """Receiver in a background thread, broadcast in this one. Returns (rx, duration, latency)."""
+    result = {"rx": None}
     ready = threading.Event()
+    expected = len(build_signal(message)) / FS + END_SILENCE_TIME
+    max_time = START_TIMEOUT + 2 * expected  # safety net so a noisy room can't hang the test
 
     def listen():
         try:
-            result["received"] = receive(ready=ready, verbose=False)
-        except Exception as e:  # e.g. decode_from_midi failing on garbage
+            result["rx"] = receive_detailed(ready=ready, start_timeout=START_TIMEOUT,
+                                            max_time=max_time)
+        except Exception as e:
             print(f"    receiver error: {e!r}")
         finally:
+            result["t_done"] = time.perf_counter()
             ready.set()  # never leave the main thread waiting
 
     listener = threading.Thread(target=listen)
     listener.start()
-    ready.wait()             # broadcast only once the microphone is listening
+    ready.wait()  # broadcast only once the microphone is listening
+    t_start = time.perf_counter()
     duration = broadcast(message)
     listener.join()
-    return result["received"], duration
+    return result["rx"], duration, result["t_done"] - t_start
+
+
+def evaluate(run_id, conditions, message, sent_midis, rx, duration, latency,
+             bits_per_symbol, bits_per_char):
+    """Computes one runs.csv row and the symbols.csv rows for a single message."""
+    rx = rx or {}
+    received_text = rx.get("text") or ""
+    tones = rx.get("tones", [])
+    received_midis = [t["midi"] for t in tones]
+    n_chars, n_symbols = len(message), len(sent_midis)
+
+    c_ok, c_sub, c_del, c_ins = count_ops(align(message, received_text))
+    symbol_ops = align(sent_midis, received_midis)
+    _, s_sub, s_del, s_ins = count_ops(symbol_ops)
+    cer = (c_sub + c_del + c_ins) / n_chars
+
+    symbol_rows = []
+    for op, i, j in symbol_ops:
+        sent = sent_midis[i] if i is not None else None
+        tone = tones[j] if j is not None else None
+        reference = sent if sent is not None else (tone["midi"] if tone else None)
+        symbol_rows.append({
+            "run_id": run_id, "conditions": conditions, "tone_time": MESSAGE_TONE_TIME,
+            "op": op, "sent_midi": sent,
+            "received_midi": tone["midi"] if tone else None,
+            "cents_error": round((tone["midi_est"] - reference) * 100, 1) if tone else None,
+            "blocks": tone["blocks"] if tone else None,
+            "expected_blocks": BLOCKS_PER_TONE,
+            "agreement": round(tone["agreement"], 3) if tone else None,
+            "rms": round(tone["rms"], 4) if tone else None,
+        })
+
+    matched_cents = [abs(r["cents_error"]) for r in symbol_rows if r["op"] == "match"]
+    blocks = [t["blocks"] for t in tones]
+    run_row = {
+        "run_id": run_id, "conditions": conditions,
+        "tone_time": MESSAGE_TONE_TIME, "pause_time": PAUSE_TIME,
+        "message": message, "received": received_text,
+        "n_chars": n_chars, "n_symbols": n_symbols,
+        "synced": int(bool(rx.get("synced"))), "timed_out": int(bool(rx.get("timed_out"))),
+        "exact": int(received_text == message),
+        "char_substitutions": c_sub, "char_deletions": c_del, "char_insertions": c_ins,
+        "char_error_rate": round(cer, 4), "char_accuracy": round(max(0.0, 1 - cer), 4),
+        "symbol_substitutions": s_sub, "symbol_deletions": s_del, "symbol_insertions": s_ins,
+        "symbol_error_rate": round((s_sub + s_del + s_ins) / max(1, n_symbols), 4),
+        "duration_s": round(duration, 3), "latency_s": round(latency, 3),
+        "decode_wait_s": round(latency - duration, 3),
+        "bits_per_symbol": round(bits_per_symbol, 3),
+        "gross_bitrate_bps": round(bits_per_symbol / (MESSAGE_TONE_TIME + PAUSE_TIME), 3),
+        "effective_bitrate_bps": round(n_symbols * bits_per_symbol / duration, 3),
+        "payload_bitrate_bps": round(n_chars * bits_per_char / duration, 3),
+        "goodput_bps": round(c_ok * bits_per_char / duration, 3),
+        "goodput_chars_s": round(c_ok / duration, 3),
+        "mean_abs_cents": round(statistics.mean(matched_cents), 1) if matched_cents else None,
+        "max_abs_cents": max(matched_cents) if matched_cents else None,
+        "mean_blocks_per_tone": round(statistics.mean(blocks), 2) if blocks else None,
+        "min_blocks_per_tone": min(blocks) if blocks else None,
+        "decode_error": rx.get("decode_error") if rx else "receiver crashed",
+    }
+    return run_row, symbol_rows
+
+
+def open_csv(path, fields):
+    is_new = not path.exists()
+    f = path.open("a", newline="", encoding="utf-8")
+    writer = csv.DictWriter(f, fields)
+    if is_new:
+        writer.writeheader()
+    return f, writer
 
 
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("file", help="text file, one message per line")
+    parser.add_argument("--repeats", type=int, default=1, help="how many times to send each line")
+    parser.add_argument("--conditions", default="default",
+                        help="free-text label of the setup, e.g. 'desk, 50 cm, quiet'")
+    parser.add_argument("--out", default="results", help="output directory for the CSV files")
+    args = parser.parse_args()
 
-    text = Path(sys.argv[1]).read_text(encoding="utf-8")
+    alphabet = ALPHABET_SIZE
+    bits_per_symbol = math.log2(alphabet)
+    charset = CHARSET_SIZE
+    bits_per_char = math.log2(charset)  # information carried by one character of the message
+    print(f"Tone time {MESSAGE_TONE_TIME} s, pause {PAUSE_TIME} s, "
+          f"charset {charset} characters = {bits_per_char:.2f} bit/char, "
+          f"alphabet {alphabet} tones = {bits_per_symbol:.2f} bit/symbol, "
+          f"gross bit rate {bits_per_symbol / (MESSAGE_TONE_TIME + PAUSE_TIME):.2f} bit/s\n")
+
+    text = Path(args.file).read_text(encoding="utf-8")
     messages = [line.strip() for line in text.splitlines() if line.strip()]
-    csv_path = Path(sys.argv[2] if len(sys.argv) > 2 else "results.csv")
-    write_header = not csv_path.exists()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    runs_file, run_writer = open_csv(out / "runs.csv", RUN_FIELDS)
+    symbols_file, symbol_writer = open_csv(out / "symbols.csv", SYMBOL_FIELDS)
 
-    exact_count = 0
-    accuracy_sum = 0.0
-    with csv_path.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["tone_time", "sent", "received", "exact",
-                             "accuracy", "duration_s", "chars_per_s"])
-
-        for i, message in enumerate(messages, 1):
-            if not message.isascii():
-                print(f"[{i}/{len(messages)}] SKIP (not ASCII): {message!r}")
+    rows = []
+    total = args.repeats * len(messages)
+    session = time.strftime("%Y%m%d-%H%M%S")
+    try:
+        for n, message in enumerate(messages * args.repeats, 1):
+            try:
+                sent_midis = list(encode_to_midi(message))
+            except Exception as e:
+                print(f"[{n}/{total}] SKIP, codec can't encode it ({e!r}): {message!r}")
                 continue
 
-            received, duration = run_one(message)
-            received = received or ""
-            exact = received == message
-            accuracy = SequenceMatcher(None, message, received).ratio()
-            chars_per_s = len(message) / duration
+            rx, duration, latency = run_one(message)
+            run_row, symbol_rows = evaluate(f"{session}-{n}", args.conditions, message,
+                                            sent_midis, rx, duration, latency,
+                                            bits_per_symbol, bits_per_char)
+            run_writer.writerow(run_row)
+            symbol_writer.writerows(symbol_rows)
+            runs_file.flush()
+            symbols_file.flush()
+            rows.append(run_row)
 
-            exact_count += exact
-            accuracy_sum += accuracy
-            status = "OK " if exact else "ERR"
-            print(f"[{i}/{len(messages)}] {status} accuracy {accuracy:.0%}, "
-                  f"{chars_per_s:.2f} chars/s, {duration:.1f} s")
-            if not exact:
+            if run_row["exact"]:
+                status = "OK  "
+            elif not run_row["synced"]:
+                status = "SYNC"   # start tone not heard
+            elif run_row["timed_out"]:
+                status = "TIME"   # end-of-message silence never came
+            else:
+                status = "ERR "
+            cents = run_row["mean_abs_cents"]
+            print(f"[{n}/{total}] {status} CER {run_row['char_error_rate']:.1%}, "
+                  f"goodput {run_row['goodput_bps']:.2f} bit/s, latency {latency:.1f} s"
+                  + (f", |cents| {cents}" if cents is not None else ""))
+            if not run_row["exact"]:
                 print(f"    sent:     {message!r}")
-                print(f"    received: {received!r}")
-
-            writer.writerow([MESSAGE_TONE_TIME, message, received, exact,
-                             f"{accuracy:.3f}", f"{duration:.2f}", f"{chars_per_s:.2f}"])
+                print(f"    received: {run_row['received']!r}")
             time.sleep(PAUSE_BETWEEN_RUNS)
+    finally:
+        runs_file.close()
+        symbols_file.close()
 
-    n = len(messages)
-    print(f"\nTone time {MESSAGE_TONE_TIME} s: {exact_count}/{n} exact, "
-          f"mean accuracy {accuracy_sum / n:.1%}")
+    if rows:
+        def avg(key):
+            return statistics.mean(r[key] for r in rows)
+        print(f"\nSummary for tone time {MESSAGE_TONE_TIME} s ({len(rows)} messages):")
+        print(f"  synced:           {avg('synced'):.0%}")
+        print(f"  timed out:        {avg('timed_out'):.0%}")
+        print(f"  exact messages:   {avg('exact'):.0%}")
+        print(f"  char error rate:  {avg('char_error_rate'):.2%}")
+        print(f"  gross bit rate:   {rows[0]['gross_bitrate_bps']:.2f} bit/s")
+        print(f"  effective rate:   {avg('effective_bitrate_bps'):.2f} bit/s")
+        print(f"  goodput:          {avg('goodput_bps'):.2f} bit/s")
+        print(f"  latency:          {avg('latency_s'):.2f} s")
 
 
 if __name__ == "__main__":

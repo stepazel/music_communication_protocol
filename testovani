@@ -13,7 +13,14 @@
 3. menit kodovani (vyssi tony) a zaroven zmensovat tone_time -> zvyseni propustnosti a zmenseni loss?
 
 
-BITOVA rychlost
+BITOVA rychlost:     bits_per_symbol = math.log2(alphabet)
 GOODPUT = rychlost x presnost. To je to nejdulezitejsi
+
+Bitové rychlosti. gross_bitrate_bps je teoretický strop daný délkou tónu a pauzy. effective_bitrate_bps je skutečná rychlost včetně startovního tónu. payload_bitrate_bps je rychlost samotného textu (7 bitů na ASCII znak). Pro srovnání s jinými protokoly se obvykle uvádí hrubá a efektivní rychlost. Velikost abecedy (počet různých tónů) skript zjistí sám z tvého kodeku. Kdyby to vyšlo špatně, nastav ji ručně v ALPHABET_SIZE.
+Goodput v bitech i znacích za sekundu: jen správně doručené znaky, vztažené k době vysílání.
+Latence od začátku vysílání po dekódovanou zprávu. decode_wait_s z ní ukazuje, kolik zabralo čekání na ticho na konci, tedy režii detekce konce zprávy.
+Chyby rozdělené na záměny, vynechání a vložení, na úrovni znaků i tónů, plus chybovost (CER, SER).
+Rezerva detekce: průměrná a maximální odchylka v centech a kolik bloků tón reálně zabral.
+Stav: SYNC znamená, že přijímač neslyšel startovní tón. TIME znamená, že nikdy nepřišlo ticho na konci, typicky když je hluk v místnosti nad MIN_RMS. Kvůli tomu jsem do přijímače přidal pojistku max_time, aby se test nezasekl.
 
 
