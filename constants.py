@@ -14,6 +14,7 @@ PAUSE_TIME = MESSAGE_TONE_TIME                  # silence after each tone
 BROADCAST_START_TIME = 4 * MESSAGE_TONE_TIME    # start tone, long enough to sync on reliably
 END_SILENCE_TIME = max(1.0, 4 * PAUSE_TIME)     # this much silence = end of message
 FADE_TIME = min(0.005, MESSAGE_TONE_TIME / 10)  # fade-in/out against pops
+MESSAGE_GAP = END_SILENCE_TIME + 1.0            # silence between test messages (two-laptop tests)
 
 # --- derived analysis parameters ---
 BLOCKS_PER_TONE = 4                             # receiver reads several blocks per tone

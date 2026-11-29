@@ -1,3 +1,4 @@
+import time
 from collections import Counter
 
 import numpy as np
@@ -67,10 +68,11 @@ def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verb
     max_time:      stop listening after this many seconds in total, e.g. when background
                    noise is louder than MIN_RMS and the end-of-message silence never comes
 
-    Returns a dict: synced, timed_out, tones (list of dicts), midis, text, decode_error.
+    Returns a dict: synced, timed_out, t_sync (time.perf_counter() when the start tone
+    was recognised), tones (list of dicts), midis, text, decode_error.
     """
     log = print if verbose else (lambda *args, **kwargs: None)
-    result = {"synced": False, "timed_out": False, "tones": [], "midis": [],
+    result = {"synced": False, "timed_out": False, "t_sync": None, "tones": [], "midis": [],
               "text": None, "decode_error": None}
     listened = 0.0
 
@@ -95,6 +97,7 @@ def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verb
                 block = next_block()
                 run = run + 1 if block is not None and round(block[0]) == START_MIDI else 0
             result["synced"] = True
+            result["t_sync"] = time.perf_counter()
 
             # skip the rest of the start tone, up to the pause after it
             while next_block() is not None:

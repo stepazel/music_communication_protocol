@@ -3,6 +3,10 @@
 Usage:
     python run_tests.py sentences.txt [--repeats 3] [--conditions "desk, 50 cm, quiet"] [--out results]
 
+Two laptops: start this first with --listen-only, then on the other laptop
+    python broadcaster.py sentences.txt [--repeats 3]
+with the same file, the same --repeats and the same constants.py.
+
 Every message appends rows to two CSV files in the output directory:
     runs.csv     one row per message: bit rates, goodput, latency, error counts, ...
     symbols.csv  one row per aligned tone: sent vs received MIDI, pitch error in cents, ...
@@ -20,13 +24,14 @@ from pathlib import Path
 
 from broadcaster import broadcast, build_signal
 from codec import encode_to_midi
-from constants import BLOCKS_PER_TONE, END_SILENCE_TIME, FS, MESSAGE_TONE_TIME, PAUSE_TIME
-from receiver import receive_detailed
+from constants import (BLOCK_TIME, BLOCKS_PER_TONE, END_SILENCE_TIME, FS, MESSAGE_GAP,
+                       MESSAGE_TONE_TIME, PAUSE_TIME)
+from receiver import receive_detailed, start_blocks
 
 PAUSE_BETWEEN_RUNS = 1.0  # seconds; lets room echo die down before the next message
 START_TIMEOUT = 10.0      # seconds the receiver waits for the start tone
-ALPHABET_SIZE = 32      # distinct tones the codec uses; None = detect from the codec
-CHARSET_SIZE = 32       # distinct characters the codec can send; None = detect from the codec
+ALPHABET_SIZE = None      # distinct tones the codec uses; None = detect from the codec
+CHARSET_SIZE = None       # distinct characters the codec can send; None = detect from the codec
 
 RUN_FIELDS = [
     "run_id", "conditions", "tone_time", "pause_time", "message", "received",
@@ -45,7 +50,31 @@ SYMBOL_FIELDS = [
 ]
 
 
+def detect_alphabet_size():
+    """Counts the distinct MIDI numbers the codec produces for ASCII text."""
+    midis = set()
+    for code in range(128):
+        try:
+            midis.update(encode_to_midi(chr(code)))
+        except Exception:
+            pass  # characters the codec can't encode don't count
+    try:
+        midis.update(encode_to_midi("".join(chr(c) for c in range(32, 127))))
+    except Exception:
+        pass
+    return len(midis)
 
+
+def detect_charset_size():
+    """Counts the ASCII characters the codec can encode (those it doesn't raise an error for)."""
+    count = 0
+    for code in range(128):
+        try:
+            encode_to_midi(chr(code))
+            count += 1
+        except Exception:
+            pass
+    return count
 
 
 def align(sent, received):
@@ -102,13 +131,36 @@ def run_one(message):
             result["t_done"] = time.perf_counter()
             ready.set()  # never leave the main thread waiting
 
-    listener = threading.Thread(target=listen)
+    listener = threading.Thread(target=listen, daemon=True)
     listener.start()
     ready.wait()  # broadcast only once the microphone is listening
     t_start = time.perf_counter()
     duration = broadcast(message)
     listener.join()
     return result["rx"], duration, result["t_done"] - t_start
+
+
+def listen_one(message, first):
+    """Two-laptop mode: only listens, the other laptop plays the same file in the same order.
+
+    Returns (rx, duration, latency). Duration is computed from the shared constants;
+    latency is estimated from the moment the start tone was recognised.
+    """
+    duration = len(build_signal(message)) / FS
+    if first:
+        start_timeout = float("inf")  # waits until you start the broadcaster
+    else:
+        # after this the message was missed and the next one is about to start,
+        # so give up on this one instead of mistaking the next message for it
+        start_timeout = MESSAGE_GAP - END_SILENCE_TIME + duration + MESSAGE_GAP / 2
+    max_time = start_timeout + 2 * (duration + END_SILENCE_TIME)
+
+    rx = receive_detailed(start_timeout=start_timeout, max_time=max_time)
+    t_done = time.perf_counter()
+    if rx["t_sync"] is None:
+        return rx, duration, float("nan")
+    # the start tone began roughly start_blocks blocks before it was recognised
+    return rx, duration, t_done - rx["t_sync"] + start_blocks * BLOCK_TIME
 
 
 def evaluate(run_id, conditions, message, sent_midis, rx, duration, latency,
@@ -188,11 +240,13 @@ def main():
     parser.add_argument("--conditions", default="default",
                         help="free-text label of the setup, e.g. 'desk, 50 cm, quiet'")
     parser.add_argument("--out", default="results", help="output directory for the CSV files")
+    parser.add_argument("--listen-only", action="store_true",
+                        help="two-laptop mode: only receive, broadcaster.py runs on the other laptop")
     args = parser.parse_args()
 
-    alphabet = ALPHABET_SIZE
+    alphabet = ALPHABET_SIZE or detect_alphabet_size()
     bits_per_symbol = math.log2(alphabet)
-    charset = CHARSET_SIZE
+    charset = CHARSET_SIZE or detect_charset_size()
     bits_per_char = math.log2(charset)  # information carried by one character of the message
     print(f"Tone time {MESSAGE_TONE_TIME} s, pause {PAUSE_TIME} s, "
           f"charset {charset} characters = {bits_per_char:.2f} bit/char, "
@@ -217,7 +271,10 @@ def main():
                 print(f"[{n}/{total}] SKIP, codec can't encode it ({e!r}): {message!r}")
                 continue
 
-            rx, duration, latency = run_one(message)
+            if args.listen_only:
+                rx, duration, latency = listen_one(message, first=not rows)
+            else:
+                rx, duration, latency = run_one(message)
             run_row, symbol_rows = evaluate(f"{session}-{n}", args.conditions, message,
                                             sent_midis, rx, duration, latency,
                                             bits_per_symbol, bits_per_char)
@@ -237,19 +294,21 @@ def main():
                 status = "ERR "
             cents = run_row["mean_abs_cents"]
             print(f"[{n}/{total}] {status} CER {run_row['char_error_rate']:.1%}, "
-                  f"goodput {run_row['goodput_bps']:.2f} bit/s, latency {latency:.1f} s"
+                  f"goodput {run_row['goodput_bps']:.2f} bit/s, latency {run_row['latency_s']} s"
                   + (f", |cents| {cents}" if cents is not None else ""))
             if not run_row["exact"]:
                 print(f"    sent:     {message!r}")
                 print(f"    received: {run_row['received']!r}")
-            time.sleep(PAUSE_BETWEEN_RUNS)
+            if not args.listen_only:
+                time.sleep(PAUSE_BETWEEN_RUNS)
     finally:
         runs_file.close()
         symbols_file.close()
 
     if rows:
         def avg(key):
-            return statistics.mean(r[key] for r in rows)
+            values = [r[key] for r in rows if r[key] is not None and not math.isnan(r[key])]
+            return statistics.mean(values) if values else float("nan")
         print(f"\nSummary for tone time {MESSAGE_TONE_TIME} s ({len(rows)} messages):")
         print(f"  synced:           {avg('synced'):.0%}")
         print(f"  timed out:        {avg('timed_out'):.0%}")
