@@ -1,75 +1,85 @@
+from collections import Counter
+
 import numpy as np
 import sounddevice as sd
 from codec import decode_from_midi
+from constants import (FS, START_MIDI, BLOCK, BLOCK_TIME, NFFT,
+                       MESSAGE_TONE_TIME, BROADCAST_START_TIME, END_SILENCE_TIME)
 
-FS = 48000
-BLOCK = 8192                        # ~0.17 s, FFT resolution ~5.4 Hz
-TARGET_MIDI = 72                    # C5 (scientific pitch notation) = 523.25 Hz
-BROADCAST_START_TIME = 1.0          # how long the tone must last, in seconds
-MIN_RMS = 0.01                      # loudness threshold to ignore background noise
-MESSAGE_TONE_TIME = 0.5
+MIN_RMS = 0.01     # loudness threshold; depends on your mic and speaker volume
+MIN_FILL = 0.6     # a tone counts if at least this fraction of its expected blocks was heard
+MIN_FREQ = 100     # ignore anything below this (DC offset, mains hum)
+
 window = np.hanning(BLOCK)
+tone_blocks = max(1, int(MIN_FILL * MESSAGE_TONE_TIME / BLOCK_TIME))
+start_blocks = max(1, int(MIN_FILL * BROADCAST_START_TIME / BLOCK_TIME))
 
-print(sd.query_devices())
 
-# FUNGUJE. Ted je to potreba zparametrizovat. Konkretne MESSAGE_TONE_TIME.
-# Bude to konstanta spolecna pro broadcast i receive
-#
 def freq_to_midi(f):
-    """Inverse of the MIDI formula. Returns a float, e.g. 72.1 = C5 + 10 cents."""
+    """Inverse of the MIDI formula, rounded to the nearest semitone."""
     return round(69 + 12 * np.log2(f / 440))
 
-held = 0.0
-with sd.InputStream(samplerate=FS, channels=1, blocksize=BLOCK) as stream:
-    while held < BROADCAST_START_TIME:
-        data, _ = stream.read(BLOCK)
-        x = data[:, 0]
-        if np.sqrt(np.mean(x ** 2)) < MIN_RMS:  # too quiet, reset
-            held = 0.0
-            continue
-        spectrum = np.abs(np.fft.rfft(x * window))
-        f = np.argmax(spectrum) * FS / BLOCK
-        if f > 0 and abs(freq_to_midi(f) - TARGET_MIDI) < 0.5:  # within ±50 cents
-            held += BLOCK / FS
-        else:
-            held = 0.0
 
-    print(f"Heard MIDI {TARGET_MIDI} for {BROADCAST_START_TIME} s!")
-    print("Let's receive the message!")
-
-    held = 0.0
-    last_midi = 0
-    captured_midis = []
-    silence_count = 0
-    while True:
-        if silence_count >= 10:
-            print("Silence. Terminating.")
-            break
-
-        if held >= MESSAGE_TONE_TIME:
-            print(f'Held {last_midi} for {held} s!')
-            captured_midis.append(last_midi)
-            held = 0.0
-            last_midi = 0
-            silence_count = 0
-            continue
-
-        data, _ = stream.read(BLOCK)
-        x = data[:, 0]
-        if np.sqrt(np.mean(x ** 2)) < MIN_RMS:  # too quiet, reset
-            silence_count += 1
-            held = 0.0
-            continue
-
-        spectrum = np.abs(np.fft.rfft(x * window))
-        f = np.argmax(spectrum) * FS / BLOCK
-        midi = freq_to_midi(f)
-        if f > 0: #and abs(freq_to_midi(f) - TARGET_MIDI) < 0.5:  # within ±50 cents
-            held += BLOCK / FS
-            last_midi = midi
-        else:
-            held = 0.0
+def read_block(stream):
+    """Reads one block. Returns the detected MIDI number, or None for silence."""
+    data, _ = stream.read(BLOCK)
+    x = data[:, 0]
+    if np.sqrt(np.mean(x ** 2)) < MIN_RMS:
+        return None
+    spectrum = np.abs(np.fft.rfft(x * window, n=NFFT))  # zero-padded for a finer grid
+    spectrum[:int(MIN_FREQ * NFFT / FS)] = 0
+    f = np.argmax(spectrum) * FS / NFFT
+    return freq_to_midi(f)
 
 
-    print(f"Received message {decode_from_midi(captured_midis)}")
+def receive(ready=None, start_timeout=10.0, verbose=True):
+    """Listens for one message and returns the decoded text.
 
+    ready:         optional threading.Event, set as soon as the microphone is listening
+    start_timeout: give up (return None) if no start tone comes within this many seconds
+    """
+    log = print if verbose else (lambda *args, **kwargs: None)
+
+    with sd.InputStream(samplerate=FS, channels=1, blocksize=BLOCK) as stream:
+        if ready is not None:
+            ready.set()
+
+        # 1) wait for the start tone
+        run = 0
+        waited = 0.0
+        while run < start_blocks:
+            if waited > start_timeout:
+                log("No start tone heard.")
+                return None
+            run = run + 1 if read_block(stream) == START_MIDI else 0
+            waited += BLOCK_TIME
+
+        # skip the rest of the start tone, up to the pause after it
+        while read_block(stream) is not None:
+            pass
+        log(f"Heard start tone (MIDI {START_MIDI}). Let's receive the message!")
+
+        # 2) each tone = a run of loud blocks between silences
+        captured_midis = []
+        current_run = []
+        silent_time = 0.0
+        while silent_time < END_SILENCE_TIME:
+            midi = read_block(stream)
+            if midi is not None:
+                current_run.append(midi)
+                silent_time = 0.0
+                continue
+
+            silent_time += BLOCK_TIME
+            if len(current_run) >= tone_blocks:
+                winner = Counter(current_run).most_common(1)[0][0]  # majority vote
+                captured_midis.append(winner)
+                log(f"Tone: MIDI {winner}  (blocks: {current_run})")
+            current_run = []  # too-short runs are noise and get dropped
+
+    log("Silence. Terminating.")
+    return decode_from_midi(captured_midis)
+
+
+if __name__ == "__main__":
+    print(f"Received message: {receive(start_timeout=float('inf'))}")

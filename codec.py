@@ -40,6 +40,12 @@ def encode_to_midi(message: str):
     return [codec_table[char] for char in message]
 
 def decode_from_midi(midis):
-    return ''.join([inverse_codec_table[midi_number] for midi_number in midis])
+    message = ''
+    for midi_number in midis:
+        try:
+            message += inverse_codec_table[midi_number]
+        except KeyError:
+            message += '#' # unknown tone
+    return message
 
 

@@ -1,0 +1,19 @@
+1. spustit v techto prostredich:
+    notebook<->notebook v tiche mistnosti (perfektni)
+        - pak s rozhovorem
+    reproduktor->notebook (zkusebna)
+        - v tichu
+        - s pustenou hudbou
+    reproduktor->mikrofon hned u nej
+        - v tichu (perfektni)
+        - s hlasitou hudbou z macu
+
+2. menit tone_time (zmensovat) -> zvyseni propustnosti
+
+3. menit kodovani (vyssi tony) a zaroven zmensovat tone_time -> zvyseni propustnosti a zmenseni loss?
+
+
+BITOVA rychlost
+GOODPUT = rychlost x presnost. To je to nejdulezitejsi
+
+
