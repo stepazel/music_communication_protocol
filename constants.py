@@ -7,7 +7,7 @@ FS = 48000                  # sample rate, the same for generating, playing and 
 START_MIDI = 72             # C5 (scientific pitch notation) = 523.25 Hz
 
 # --- the one knob to tune ---
-MESSAGE_TONE_TIME = 0.05    # length of one message tone in seconds
+MESSAGE_TONE_TIME = 0.03    # length of one message tone in seconds
 
 # --- derived timing ---
 PAUSE_TIME = MESSAGE_TONE_TIME                  # silence after each tone

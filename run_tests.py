@@ -3,6 +3,8 @@
 Usage:
     python run_tests.py sentences.txt [--repeats 3] [--conditions "desk, 50 cm, quiet"] [--out results]
 
+Loopback cable on one interface: add --loopback (one full-duplex stream, see duplex.py).
+
 Two laptops: start this first with --listen-only, then on the other laptop
     python broadcaster.py sentences.txt [--repeats 3]
 with the same file, the same --repeats and the same constants.py.
@@ -20,10 +22,12 @@ import statistics
 import threading
 import time
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 from broadcaster import broadcast, build_signal
 from codec import encode_to_midi
+from duplex import DuplexStream
 from constants import (BLOCK_TIME, BLOCKS_PER_TONE, END_SILENCE_TIME, FS, MESSAGE_GAP,
                        MESSAGE_TONE_TIME, PAUSE_TIME)
 from receiver import receive_detailed, start_blocks
@@ -114,29 +118,34 @@ def count_ops(ops):
     return c["match"], c["sub"], c["del"], c["ins"]
 
 
-def run_one(message):
-    """Receiver in a background thread, broadcast in this one. Returns (rx, duration, latency)."""
+def run_one(message, loopback=False):
+    """Receiver in a background thread, broadcast in this one. Returns (rx, duration, latency).
+
+    loopback: play and record through one full-duplex stream (duplex.py) instead of
+              two separate streams.
+    """
     result = {"rx": None}
     ready = threading.Event()
     expected = len(build_signal(message)) / FS + END_SILENCE_TIME
     max_time = START_TIMEOUT + 2 * expected  # safety net so a noisy room can't hang the test
 
-    def listen():
-        try:
-            result["rx"] = receive_detailed(ready=ready, start_timeout=START_TIMEOUT,
-                                            max_time=max_time)
-        except Exception as e:
-            print(f"    receiver error: {e!r}")
-        finally:
-            result["t_done"] = time.perf_counter()
-            ready.set()  # never leave the main thread waiting
+    with DuplexStream() if loopback else nullcontext() as duplex:
+        def listen():
+            try:
+                result["rx"] = receive_detailed(ready=ready, start_timeout=START_TIMEOUT,
+                                                max_time=max_time, stream=duplex)
+            except Exception as e:
+                print(f"    receiver error: {e!r}")
+            finally:
+                result["t_done"] = time.perf_counter()
+                ready.set()  # never leave the main thread waiting
 
-    listener = threading.Thread(target=listen, daemon=True)
-    listener.start()
-    ready.wait()  # broadcast only once the microphone is listening
-    t_start = time.perf_counter()
-    duration = broadcast(message)
-    listener.join()
+        listener = threading.Thread(target=listen, daemon=True)
+        listener.start()
+        ready.wait()  # broadcast only once the receiver is listening
+        t_start = time.perf_counter()
+        duration = duplex.play(build_signal(message)) if loopback else broadcast(message)
+        listener.join()
     return result["rx"], duration, result["t_done"] - t_start
 
 
@@ -240,8 +249,11 @@ def main():
     parser.add_argument("--conditions", default="default",
                         help="free-text label of the setup, e.g. 'desk, 50 cm, quiet'")
     parser.add_argument("--out", default="results", help="output directory for the CSV files")
-    parser.add_argument("--listen-only", action="store_true",
-                        help="two-laptop mode: only receive, broadcaster.py runs on the other laptop")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--listen-only", action="store_true",
+                      help="two-laptop mode: only receive, broadcaster.py runs on the other laptop")
+    mode.add_argument("--loopback", action="store_true",
+                      help="cable from output to input of one interface, one full-duplex stream")
     args = parser.parse_args()
 
     alphabet = ALPHABET_SIZE or detect_alphabet_size()
@@ -274,7 +286,7 @@ def main():
             if args.listen_only:
                 rx, duration, latency = listen_one(message, first=not rows)
             else:
-                rx, duration, latency = run_one(message)
+                rx, duration, latency = run_one(message, args.loopback)
             run_row, symbol_rows = evaluate(f"{session}-{n}", args.conditions, message,
                                             sent_midis, rx, duration, latency,
                                             bits_per_symbol, bits_per_char)

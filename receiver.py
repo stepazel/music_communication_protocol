@@ -1,5 +1,6 @@
 import time
 from collections import Counter
+from contextlib import nullcontext
 
 import numpy as np
 import sounddevice as sd
@@ -7,7 +8,8 @@ from codec import decode_from_midi
 from constants import (FS, START_MIDI, BLOCK, BLOCK_TIME, NFFT,
                        MESSAGE_TONE_TIME, BROADCAST_START_TIME, END_SILENCE_TIME)
 
-MIN_RMS = 0.01     # loudness threshold; depends on your mic and speaker volume
+MIN_RMS = 0.01       # absolute loudness threshold used while waiting for the start tone
+SILENCE_RATIO = 0.1  # after the start tone: a block is silence below 10 % of the start tone's RMS
 MIN_FILL = 0.6     # a tone counts if at least this fraction of its expected blocks was heard
 MIN_FREQ = 100     # ignore anything below this (DC offset, mains hum)
 
@@ -22,19 +24,19 @@ def freq_to_midi(f):
     return 69 + 12 * np.log2(f / 440)
 
 
-def read_block(stream):
+def read_block(stream, threshold=MIN_RMS):
     """Reads one block. Returns (midi, rms) with midi as an unrounded float, or None for silence."""
     data, _ = stream.read(BLOCK)
-    x = data[:, 0]
+    x = data[:, 0] - np.mean(data[:, 0])  # remove DC offset
     rms = float(np.sqrt(np.mean(x ** 2)))
-    if rms < MIN_RMS:
+    if rms < threshold:
         return None
 
     spectrum = np.abs(np.fft.rfft(x * window, n=NFFT))  # zero-padded for a finer grid
     spectrum[:min_bin] = 0
     k = int(np.argmax(spectrum))
-    if k == 0:
-        return None
+    if k <= min_bin + 1:
+        return None  # strongest energy lies below MIN_FREQ: hum, DC, thumps, not a tone
 
     offset = 0.0
     if min_bin < k < len(spectrum) - 1:
@@ -60,13 +62,16 @@ def summarize_run(run):
     }
 
 
-def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verbose=False):
+def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verbose=False,
+                     stream=None):
     """Listens for one message and returns everything the receiver saw.
 
     ready:         optional threading.Event, set as soon as the microphone is listening
     start_timeout: give up if no start tone comes within this many seconds
     max_time:      stop listening after this many seconds in total, e.g. when background
                    noise is louder than MIN_RMS and the end-of-message silence never comes
+    stream:        optional already-open stream to read from (e.g. duplex.DuplexStream);
+                   by default a new input stream on the default input device is opened
 
     Returns a dict: synced, timed_out, t_sync (time.perf_counter() when the start tone
     was recognised), tones (list of dicts), midis, text, decode_error.
@@ -76,33 +81,45 @@ def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verb
               "text": None, "decode_error": None}
     listened = 0.0
 
-    with sd.InputStream(samplerate=FS, channels=1, blocksize=BLOCK) as stream:
+    own_stream = sd.InputStream(samplerate=FS, channels=1) if stream is None else None
+    with own_stream if own_stream is not None else nullcontext(stream) as stream:
         if ready is not None:
             ready.set()
+
+        threshold = MIN_RMS
 
         def next_block():
             nonlocal listened
             listened += BLOCK_TIME
             if listened > max_time:
                 raise TimeoutError
-            return read_block(stream)
+            return read_block(stream, threshold)
 
         try:
             # 1) wait for the start tone
-            run = 0
-            while run < start_blocks:
+            start_rms = []
+            while len(start_rms) < start_blocks:
                 if listened > start_timeout:
                     log("No start tone heard.")
                     return result
                 block = next_block()
-                run = run + 1 if block is not None and round(block[0]) == START_MIDI else 0
+                if block is not None and round(block[0]) == START_MIDI:
+                    start_rms.append(block[1])
+                else:
+                    start_rms = []
             result["synced"] = True
             result["t_sync"] = time.perf_counter()
+
+            # from now on silence is relative to how loud the start tone arrived,
+            # so echoes, tails and noise well below the signal don't count as tones
+            threshold = max(MIN_RMS, SILENCE_RATIO * float(np.median(start_rms)))
+            result["silence_threshold"] = threshold
 
             # skip the rest of the start tone, up to the pause after it
             while next_block() is not None:
                 pass
-            log(f"Heard start tone (MIDI {START_MIDI}). Let's receive the message!")
+            log(f"Heard start tone (MIDI {START_MIDI}), silence threshold {threshold:.4f} RMS. "
+                f"Let's receive the message!")
 
             # 2) each tone = a run of loud blocks between silences
             current_run = []
@@ -134,9 +151,9 @@ def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verb
     return result
 
 
-def receive(ready=None, start_timeout=10.0, max_time=float("inf"), verbose=True):
+def receive(ready=None, start_timeout=10.0, max_time=float("inf"), verbose=True, stream=None):
     """Listens for one message and returns the decoded text (None if nothing was received)."""
-    return receive_detailed(ready, start_timeout, max_time, verbose)["text"]
+    return receive_detailed(ready, start_timeout, max_time, verbose, stream)["text"]
 
 
 if __name__ == "__main__":
