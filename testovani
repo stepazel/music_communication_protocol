@@ -24,3 +24,12 @@ Rezerva detekce: průměrná a maximální odchylka v centech a kolik bloků tó
 Stav: SYNC znamená, že přijímač neslyšel startovní tón. TIME znamená, že nikdy nepřišlo ticho na konci, typicky když je hluk v místnosti nad MIN_RMS. Kvůli tomu jsem do přijímače přidal pojistku max_time, aby se test nezasekl.
 
 
+POCHOPENI:
+    - sepsat vsechny mereni, jejich vyznam a vzorecky. Tj. abych vsechny relevantni sloupce v mereni umel popsat
+
+VYSTUPY:
+fyzicka vrstva
+    - urcite lepsi dynamicky mikrofon nez zpevovy
+    - vic jak 1 metr a uz zacinaji byt ztraty, jinak perfektni (pro T = 0.1s)
+    - pro notebookovy mic uz bylo napr. 5 metru fakt hodne, a hlasitost to nezachranila
+
