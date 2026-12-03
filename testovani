@@ -27,9 +27,19 @@ Stav: SYNC znamená, že přijímač neslyšel startovní tón. TIME znamená, �
 POCHOPENI:
     - sepsat vsechny mereni, jejich vyznam a vzorecky. Tj. abych vsechny relevantni sloupce v mereni umel popsat
 
+Co chci v grafu:
+    - vzdalenost + sum vs loss
+    - shorter T + same encoding => loss
+    - shorter T + higher encoding => higher goodput
+
 VYSTUPY:
 fyzicka vrstva
     - urcite lepsi dynamicky mikrofon nez zpevovy
     - vic jak 1 metr a uz zacinaji byt ztraty, jinak perfektni (pro T = 0.1s)
     - pro notebookovy mic uz bylo napr. 5 metru fakt hodne, a hlasitost to nezachranila
+
+Kodovani:
+    - pod rychlost T=0.05 s zacalo byt nejasne male a (nejnizsi ton)
+    - pri T=0.01 uz zacne byt vzorkovaci block mensi nez je 1 perioda tonu napr C4 (262 Hz) ma periodu 3,8 ms, takze se do T=0.01=2,5ms nevejde
+
 

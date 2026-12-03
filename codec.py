@@ -1,4 +1,5 @@
 # Module for encoding and decoding messages from string to notes and vice versa
+from constants import MIDI_OFFSET
 
 codec_table = {
     "a": 57, # a3 - male a
@@ -35,10 +36,10 @@ codec_table = {
     "'": 88,
 }
 
-inverse_codec_table = {v: k for k, v in codec_table.items()}
+inverse_codec_table = {v+MIDI_OFFSET: k for k, v in codec_table.items()}
 
 def encode_to_midi(message: str):
-    return [codec_table[char] for char in message]
+    return [codec_table[char] + MIDI_OFFSET for char in message]
 
 def decode_from_midi(midis):
     message = ''
