@@ -1,7 +1,9 @@
 # Music Communication Protocol
 
-This protocol aims to send and receive data through music - notes.
-
+- This protocol aims to send and receive data through music - notes.
+- The primary goal of this project was to communicate with a machine through music (which is fun)
+- The secondary goal of this project was to find the physical boundaries of this simple protocol and its modulation.
+  - It managed to achieve a throughput of **790 bit/s** - more than 2x the throughput of Bell 103 (300 bit/s)
 ## Protocol characteristics
 
 - Simplex (one-way communication)
