@@ -1,4 +1,0 @@
-tone_time,sent,received,exact,accuracy,duration_s,chars_per_s
-0.1,"kdo jinemu jamu kopa, sam do ni pada.","kdo jinmu jmukopa, sam do n#ada.",False,0.899,7.90,4.68
-0.1,"trida miru neni zadna broadway, trida miru neni kosmicka draha","trida miru neni zadna broadway, trida miru neni kosmicka draha",True,1.000,12.90,4.81
-0.1,tri sta tricet tri stribrnych strikacek strikalo pres tri sta tricet tri stribrnych strech,tri sta tricet tri stribrnych strikacek strikalo pres tri sta tricet tri stribrnych strech,True,1.000,18.50,4.86

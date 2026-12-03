@@ -5,6 +5,9 @@ Usage:
 
 Loopback cable on one interface: add --loopback (one full-duplex stream, see duplex.py).
 
+A person plays the messages (e.g. on a piano into the computer's input): add --human.
+The notes to play are printed before each message; the receiver waits as long as it takes.
+
 Two laptops: start this first with --listen-only, then on the other laptop
     python broadcaster.py sentences.txt [--repeats 3]
 with the same file, the same --repeats and the same constants.py.
@@ -16,6 +19,7 @@ Every message appends rows to two CSV files in the output directory:
 Change MESSAGE_TONE_TIME in constants.py between sessions; it is stored with every row.
 """
 import argparse
+import textwrap
 import csv
 import math
 import statistics
@@ -26,10 +30,11 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from broadcaster import broadcast, build_signal
+import sounddevice as sd
 from codec import encode_to_midi
 from duplex import DuplexStream
 from constants import (BLOCK_TIME, BLOCKS_PER_TONE, END_SILENCE_TIME, FS, MESSAGE_GAP,
-                       MESSAGE_TONE_TIME, PAUSE_TIME)
+                       MESSAGE_TONE_TIME, PAUSE_TIME, START_MIDI)
 from receiver import receive_detailed, start_blocks
 
 PAUSE_BETWEEN_RUNS = 1.0  # seconds; lets room echo die down before the next message
@@ -172,6 +177,43 @@ def listen_one(message, first):
     return rx, duration, t_done - rx["t_sync"] + start_blocks * BLOCK_TIME
 
 
+NOTE_NAMES = ["c", "cis", "d", "dis", "e", "f", "fis", "g", "gis", "a", "ais", "h"]
+
+
+def note_name(midi):
+    """MIDI number -> Czech (Helmholtz) note name: 60 -> c1, 72 -> c2, 48 -> c, 36 -> C."""
+    name, octave = NOTE_NAMES[midi % 12], midi // 12 - 1  # octave in scientific notation
+    if octave >= 4:
+        return f"{name}{octave - 3}"         # one-line octave and up: c1, c2, ...
+    if octave == 3:
+        return name                          # small octave: c ... h
+    if octave == 2:
+        return name.capitalize()             # great octave: C ... H
+    return name.capitalize() + "₁₂"[1 - octave]  # contra C₁, subcontra A₂
+
+
+def listen_human(message, sent_midis, end_silence):
+    """A person plays the message: prints the notes to play and waits as long as it takes.
+
+    Returns (rx, duration, latency). Duration is the real playing time, from the start of
+    the start tone to the end of the last note, so the bit rates reflect the player.
+    """
+    notes = [note_name(m) for m in sent_midis]
+    print(f"\nPlay {len(notes)} notes. Hold {note_name(START_MIDI)} for ~0.5 s, release, then "
+          f"(no sustain pedal, short gaps, at most {end_silence:g} s pause):")
+    print(textwrap.indent(textwrap.fill("  ".join(notes), 100), "    "))
+    out_of_range = [note_name(m) for m in sent_midis if not 21 <= m <= 108]
+    if out_of_range:
+        print(f"  WARNING: notes outside the piano range (A₂–c5): {', '.join(out_of_range)}")
+
+    rx = receive_detailed(start_timeout=float("inf"), end_silence=end_silence)
+    t_done = time.perf_counter()
+    if rx["t_sync"] is None:
+        return rx, float("nan"), float("nan")
+    t_start = rx["t_sync"] - start_blocks * BLOCK_TIME  # the start tone began about this early
+    return rx, (t_done - end_silence) - t_start, t_done - t_start
+
+
 def evaluate(run_id, conditions, message, sent_midis, rx, duration, latency,
              bits_per_symbol, bits_per_char):
     """Computes one runs.csv row and the symbols.csv rows for a single message."""
@@ -249,12 +291,20 @@ def main():
     parser.add_argument("--conditions", default="default",
                         help="free-text label of the setup, e.g. 'desk, 50 cm, quiet'")
     parser.add_argument("--out", default="results", help="output directory for the CSV files")
+    parser.add_argument("--input-device", help="part of the input device's name, e.g. 'Scarlett'")
+    parser.add_argument("--end-silence", type=float, default=3.0,
+                        help="--human only: seconds of silence that end a message (default 3)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--listen-only", action="store_true",
                       help="two-laptop mode: only receive, broadcaster.py runs on the other laptop")
+    mode.add_argument("--human", action="store_true",
+                      help="a person plays the messages, e.g. on a piano; prints the notes to play")
     mode.add_argument("--loopback", action="store_true",
                       help="cable from output to input of one interface, one full-duplex stream")
     args = parser.parse_args()
+
+    if args.input_device:
+        sd.default.device = (args.input_device, sd.default.device[1])
 
     alphabet = ALPHABET_SIZE or detect_alphabet_size()
     bits_per_symbol = math.log2(alphabet)
@@ -283,7 +333,9 @@ def main():
                 print(f"[{n}/{total}] SKIP, codec can't encode it ({e!r}): {message!r}")
                 continue
 
-            if args.listen_only:
+            if args.human:
+                rx, duration, latency = listen_human(message, sent_midis, args.end_silence)
+            elif args.listen_only:
                 rx, duration, latency = listen_one(message, first=not rows)
             else:
                 rx, duration, latency = run_one(message, args.loopback)
@@ -311,7 +363,7 @@ def main():
             if not run_row["exact"]:
                 print(f"    sent:     {message!r}")
                 print(f"    received: {run_row['received']!r}")
-            if not args.listen_only:
+            if not (args.listen_only or args.human):
                 time.sleep(PAUSE_BETWEEN_RUNS)
     finally:
         runs_file.close()

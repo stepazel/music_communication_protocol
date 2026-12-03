@@ -8,7 +8,8 @@ from codec import decode_from_midi
 from constants import (FS, START_MIDI, BLOCK, BLOCK_TIME, NFFT,
                        MESSAGE_TONE_TIME, BROADCAST_START_TIME, END_SILENCE_TIME)
 
-MIN_RMS = 0.01       # absolute loudness threshold used while waiting for the start tone
+INPUT_CHANNEL = 1    # which input of the device to listen on: 0 = input 1, 1 = input 2, ...
+MIN_RMS = 0.001       # absolute loudness threshold used while waiting for the start tone
 SILENCE_RATIO = 0.1  # after the start tone: a block is silence below 10 % of the start tone's RMS
 MIN_FILL = 0.6     # a tone counts if at least this fraction of its expected blocks was heard
 MIN_FREQ = 100     # ignore anything below this (DC offset, mains hum)
@@ -27,7 +28,7 @@ def freq_to_midi(f):
 def read_block(stream, threshold=MIN_RMS):
     """Reads one block. Returns (midi, rms) with midi as an unrounded float, or None for silence."""
     data, _ = stream.read(BLOCK)
-    x = data[:, 0] - np.mean(data[:, 0])  # remove DC offset
+    x = data[:, -1] - np.mean(data[:, -1])  # last column = INPUT_CHANNEL; remove DC offset
     rms = float(np.sqrt(np.mean(x ** 2)))
     if rms < threshold:
         return None
@@ -63,7 +64,7 @@ def summarize_run(run):
 
 
 def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verbose=False,
-                     stream=None):
+                     stream=None, end_silence=END_SILENCE_TIME):
     """Listens for one message and returns everything the receiver saw.
 
     ready:         optional threading.Event, set as soon as the microphone is listening
@@ -72,6 +73,7 @@ def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verb
                    noise is louder than MIN_RMS and the end-of-message silence never comes
     stream:        optional already-open stream to read from (e.g. duplex.DuplexStream);
                    by default a new input stream on the default input device is opened
+    end_silence:   this much silence (seconds) ends the message
 
     Returns a dict: synced, timed_out, t_sync (time.perf_counter() when the start tone
     was recognised), tones (list of dicts), midis, text, decode_error.
@@ -81,7 +83,8 @@ def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verb
               "text": None, "decode_error": None}
     listened = 0.0
 
-    own_stream = sd.InputStream(samplerate=FS, channels=1) if stream is None else None
+    # open channels up to INPUT_CHANNEL; read_block takes the last one
+    own_stream = sd.InputStream(samplerate=FS, channels=INPUT_CHANNEL + 1) if stream is None else None
     with own_stream if own_stream is not None else nullcontext(stream) as stream:
         if ready is not None:
             ready.set()
@@ -124,7 +127,7 @@ def receive_detailed(ready=None, start_timeout=10.0, max_time=float("inf"), verb
             # 2) each tone = a run of loud blocks between silences
             current_run = []
             silent_time = 0.0
-            while silent_time < END_SILENCE_TIME:
+            while silent_time < end_silence:
                 block = next_block()
                 if block is not None:
                     current_run.append(block)
